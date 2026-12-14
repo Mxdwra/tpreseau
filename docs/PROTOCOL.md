@@ -204,3 +204,17 @@ serveur → bob       OK 3 2
 - Les IDs ne sont jamais réutilisés, même après un redémarrage : la sauvegarde doit enregistrer le prochain ID et la révision, pas seulement les lignes.
 - En version multi-clients : attribuer la révision et mettre les notifications en file sous le mutex du document, pour que l'ordre soit le même pour tous. Prévoir un mutex d'écriture par socket, sinon deux threads peuvent mélanger leurs trames.
 - Ajouter un `\0` après le contenu reçu avant de le passer au parser, puisque la trame n'en contient pas.
+
+## 12. État de l'implémentation V1 (1 client / 1 serveur)
+
+- Commandes implémentées : `LOGIN`, `GET`, `ADD`, `EDIT`, `DEL`, `QUIT`. `LOCK` et `UNLOCK` répondent `ERR BAD_CMD` : avec un seul client, il n'y a personne contre qui verrouiller.
+- Serveur séquentiel : un client à la fois (`accept` → dialogue → `close` → `accept` suivant).
+- Le serveur crée le fichier du document au démarrage s'il n'existe pas (`document.txt` par défaut) et le réécrit après chaque `ADD`, `EDIT` ou `DEL`. Format :
+
+```
+NOTEPAD <rev> <prochain_id>
+<id> <texte>
+...
+```
+
+  L'écriture passe par un fichier `.tmp` renommé ensuite, pour ne jamais laisser un fichier à moitié écrit. Si l'écriture échoue, la modification est annulée en mémoire et le client reçoit `ERR SERVER`.
