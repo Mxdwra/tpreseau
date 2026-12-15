@@ -1,19 +1,22 @@
-/* Serveur du bloc-notes partage, version 1 client / 1 serveur.
+/* Serveur du bloc-notes partage, version N clients / 1 serveur.
  *
  * Usage : ./serveur [port] [fichier]      (par defaut : 5050 document.txt)
  *
- * Le serveur est sequentiel : il accepte un client, le sert jusqu'a sa
- * deconnexion, puis accepte le suivant. Pendant ce temps, un autre client
- * peut se connecter (le noyau termine la poignee de main TCP et le met dans
- * la file de listen), mais il n'aura aucune reponse avant son tour.
- * La version N clients remplacera l'appel a servir_client() par un fork()
- * ou un thread.
+ * Apres chaque accept(), le serveur cree un thread qui s'occupe de ce client,
+ * et retourne aussitot attendre le client suivant. Tous les threads partagent
+ * le meme document en memoire : un mutex garantit qu'un seul thread a la fois
+ * le lit ou le modifie.
+ *
+ * On utilise des threads plutot que fork() : un processus fils aurait sa
+ * propre copie du document, et les modifications d'un client ne seraient
+ * pas vues par les autres.
  */
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -25,8 +28,13 @@
 #include "document.h"
 #include "protocole.h"
 
+/* Le document est partage par tous les threads. Tout acces a `doc` (et a
+ * `copie`) se fait en tenant verrou_doc : un seul thread a la fois. */
 static Document doc;      /* le document partage */
 static Document copie;    /* pour revenir en arriere si la sauvegarde echoue */
+static pthread_mutex_t verrou_doc = PTHREAD_MUTEX_INITIALIZER;
+
+#define ERREUR_ECRITURE (-1)   /* la sauvegarde du fichier a echoue */
 
 typedef struct {
     char pseudo[PSEUDO_MAX + 1];
@@ -42,7 +50,7 @@ static int repondre(int sock, const char *format, ...) {
     va_end(args);
     if (n < 0 || n > TRAME_MAX)
         n = snprintf(reponse, sizeof reponse, "ERR SERVER reponse trop longue");
-    printf("  < %s\n", reponse);
+    printf("[%d] < %s\n", sock, reponse);
     return envoyer_trame(sock, reponse, (size_t)n);
 }
 
@@ -55,6 +63,8 @@ static int repondre_erreur_doc(int sock, int resultat, unsigned long id) {
         return repondre(sock, "ERR TOO_LONG texte trop long (%d max)", LIGNE_MAX);
     case DOC_PLEIN:
         return repondre(sock, "ERR DOC_FULL document plein");
+    case ERREUR_ECRITURE:
+        return repondre(sock, "ERR SERVER erreur d'ecriture du fichier");
     default:
         return repondre(sock, "ERR SERVER erreur interne");
     }
@@ -97,27 +107,35 @@ static int pseudo_valide(const char *p) {
     return 1;
 }
 
-/* Le document vient d'etre modifie : on l'ecrit sur disque. Si l'ecriture
- * echoue, on remet le document dans son etat precedent, pour que la memoire
- * et le fichier restent identiques. Retourne 0 si la sauvegarde a reussi. */
-static int valider_modification(int sock) {
+/* Appelee avec verrou_doc tenu, juste apres une modification reussie : ecrit
+ * le document sur disque. Si l'ecriture echoue, on remet le document dans
+ * son etat precedent, pour que la memoire et le fichier restent identiques.
+ * Retourne DOC_OK ou ERREUR_ECRITURE. */
+static int sauvegarder(void) {
     if (doc_sauver(&doc) == 0)
-        return 0;
+        return DOC_OK;
     perror("Sauvegarde du document");
     doc = copie;
-    repondre(sock, "ERR SERVER erreur d'ecriture du fichier");
-    return -1;
+    return ERREUR_ECRITURE;
 }
 
 static int envoyer_document(int sock) {
-    /* OK <rev> <n>, puis une ligne "<id> <texte>" par ligne du document */
+    /* OK <rev> <n>, puis une ligne "<id> <texte>" par ligne du document.
+     * On fabrique la reponse en tenant le verrou (pour ne pas lire le
+     * document pendant qu'un autre thread le modifie), puis on rend le
+     * verrou AVANT d'envoyer : un client lent a recevoir ne doit pas
+     * bloquer les autres. */
     char reponse[TRAME_MAX + 1];
-    int pos = snprintf(reponse, sizeof reponse, "OK %lu %d", doc.rev, doc.nb);
+    pthread_mutex_lock(&verrou_doc);
+    unsigned long rev = doc.rev;
+    int nb = doc.nb;
+    int pos = snprintf(reponse, sizeof reponse, "OK %lu %d", rev, nb);
     for (int i = 0; i < doc.nb; i++)
         pos += snprintf(reponse + pos, sizeof reponse - (size_t)pos, "\n%lu %s",
                         doc.lignes[i].id, doc.lignes[i].texte);
+    pthread_mutex_unlock(&verrou_doc);
     /* 200 lignes de 256 octets tiennent toujours dans une trame */
-    printf("  < OK %lu %d\n", doc.rev, doc.nb);
+    printf("[%d] < OK %lu %d\n", sock, rev, nb);
     return envoyer_trame(sock, reponse, (size_t)pos);
 }
 
@@ -167,14 +185,17 @@ static int traiter_requete(int sock, Session *s, char *requete) {
         if (lire_id_et_texte(args, &apres, &texte) < 0) {
             r = repondre(sock, "ERR BAD_CMD usage : ADD <id_apres> <texte>");
         } else {
+            pthread_mutex_lock(&verrou_doc);      /* debut : un seul thread a la fois */
             copie = doc;
             int res = doc_ajouter(&doc, apres, texte, &nouvel_id);
-            if (res != DOC_OK)
-                r = repondre_erreur_doc(sock, res, apres);
-            else if (valider_modification(sock) < 0)
-                r = 0;
+            if (res == DOC_OK)
+                res = sauvegarder();
+            unsigned long rev = doc.rev;
+            pthread_mutex_unlock(&verrou_doc);    /* fin */
+            if (res == DOC_OK)
+                r = repondre(sock, "OK %lu %lu", nouvel_id, rev);
             else
-                r = repondre(sock, "OK %lu %lu", nouvel_id, doc.rev);
+                r = repondre_erreur_doc(sock, res, apres);
         }
 
     } else if (strcmp(cmd, "EDIT") == 0) {
@@ -183,14 +204,17 @@ static int traiter_requete(int sock, Session *s, char *requete) {
         if (lire_id_et_texte(args, &id, &texte) < 0) {
             r = repondre(sock, "ERR BAD_CMD usage : EDIT <id> <texte>");
         } else {
+            pthread_mutex_lock(&verrou_doc);
             copie = doc;
             int res = doc_modifier(&doc, id, texte);
-            if (res != DOC_OK)
-                r = repondre_erreur_doc(sock, res, id);
-            else if (valider_modification(sock) < 0)
-                r = 0;
+            if (res == DOC_OK)
+                res = sauvegarder();
+            unsigned long rev = doc.rev;
+            pthread_mutex_unlock(&verrou_doc);
+            if (res == DOC_OK)
+                r = repondre(sock, "OK %lu", rev);
             else
-                r = repondre(sock, "OK %lu", doc.rev);
+                r = repondre_erreur_doc(sock, res, id);
         }
 
     } else if (strcmp(cmd, "DEL") == 0) {
@@ -199,14 +223,17 @@ static int traiter_requete(int sock, Session *s, char *requete) {
         if (fin == NULL || *fin != '\0') {
             r = repondre(sock, "ERR BAD_CMD usage : DEL <id>");
         } else {
+            pthread_mutex_lock(&verrou_doc);
             copie = doc;
             int res = doc_supprimer(&doc, id);
-            if (res != DOC_OK)
-                r = repondre_erreur_doc(sock, res, id);
-            else if (valider_modification(sock) < 0)
-                r = 0;
+            if (res == DOC_OK)
+                res = sauvegarder();
+            unsigned long rev = doc.rev;
+            pthread_mutex_unlock(&verrou_doc);
+            if (res == DOC_OK)
+                r = repondre(sock, "OK %lu", rev);
             else
-                r = repondre(sock, "OK %lu", doc.rev);
+                r = repondre_erreur_doc(sock, res, id);
         }
 
     } else if (strcmp(cmd, "LOCK") == 0 || strcmp(cmd, "UNLOCK") == 0) {
@@ -220,39 +247,64 @@ static int traiter_requete(int sock, Session *s, char *requete) {
 
 /* Dialogue avec un client jusqu'a QUIT ou jusqu'a la coupure. */
 static void servir_client(int sock) {
-    static char requete[TRAME_MAX + 1];
+    /* Chaque thread a son propre tampon de reception. Un tampon `static`
+     * serait partage par tous les threads : la requete d'un client pourrait
+     * ecraser celle d'un autre. */
+    char *requete = malloc(TRAME_MAX + 1);
+    if (requete == NULL) {
+        perror("malloc");
+        return;
+    }
     Session s = { "", 0 };
 
     for (;;) {
         ssize_t n = recevoir_trame(sock, requete);
         if (n == 0)
-            return;               /* le client a ferme la connexion */
+            break;                /* le client a ferme la connexion */
         if (n == TRAME_INVALIDE) {
             /* longueur absurde : on ne sait plus ou commence la trame
              * suivante, la seule issue est de couper */
             repondre(sock, "ERR TOO_LONG trame invalide");
-            return;
+            break;
         }
         if (n < 0) {
             perror("Reception d'une requete");
-            return;
+            break;
         }
-        printf("%s > %s\n", s.identifie ? s.pseudo : "?", requete);
+        printf("[%d] %s > %s\n", sock, s.identifie ? s.pseudo : "?", requete);
 
         /* une requete ne contient ni '\0' ni retour a la ligne */
         if ((size_t)n != strlen(requete) || strchr(requete, '\n') != NULL) {
             if (repondre(sock, "ERR BAD_CMD caractere interdit") < 0)
-                return;
+                break;
             continue;
         }
         int r = traiter_requete(sock, &s, requete);
         if (r < 0) {
             perror("Envoi d'une reponse");
-            return;
+            break;
         }
         if (r == 1)
-            return;               /* QUIT */
+            break;                /* QUIT */
     }
+    free(requete);
+}
+
+/* Ce qu'on transmet au thread d'un client. */
+typedef struct {
+    int sock;
+    char ip[INET_ADDRSTRLEN];
+    unsigned short port;
+} InfosClient;
+
+/* Fonction executee par le thread de chaque client. */
+static void *thread_client(void *arg) {
+    InfosClient *c = arg;
+    servir_client(c->sock);
+    printf("[%d] Deconnexion de %s:%u\n", c->sock, c->ip, c->port);
+    close(c->sock);            /* fin de la connexion avec ce client */
+    free(c);
+    return NULL;
 }
 
 int main(int argc, char **argv) {
@@ -331,15 +383,33 @@ int main(int argc, char **argv) {
             perror("accept");
             break;
         }
-        char ip[INET_ADDRSTRLEN];
-        inet_ntop(AF_INET, &client.sin_addr, ip, sizeof ip);
-        printf("Connexion de %s:%u\n", ip, ntohs(client.sin_port));
+        /* Les infos du client sont copiees dans une zone allouee, propre a
+         * ce client : la variable locale `sock` sera ecrasee par le prochain
+         * accept(), peut-etre avant que le thread ait eu le temps de la lire. */
+        InfosClient *c = malloc(sizeof *c);
+        if (c == NULL) {
+            perror("malloc");
+            close(sock);
+            continue;
+        }
+        c->sock = sock;
+        inet_ntop(AF_INET, &client.sin_addr, c->ip, sizeof c->ip);
+        c->port = ntohs(client.sin_port);
+        printf("[%d] Connexion de %s:%u\n", sock, c->ip, c->port);
 
-        servir_client(sock);
-
-        /* 5. close() : fin de la connexion avec ce client */
-        close(sock);
-        printf("Deconnexion de %s:%u\n", ip, ntohs(client.sin_port));
+        /* 5. un thread par client : thread_client(c) s'execute en parallele
+         * et la boucle revient tout de suite a accept() */
+        pthread_t thread;
+        int e = pthread_create(&thread, NULL, thread_client, c);
+        if (e != 0) {
+            fprintf(stderr, "pthread_create : %s\n", strerror(e));
+            close(sock);
+            free(c);
+            continue;
+        }
+        /* personne n'attendra la fin de ce thread : ses ressources seront
+         * liberees automatiquement quand il se terminera */
+        pthread_detach(thread);
     }
     close(ecoute);
     return EXIT_FAILURE;

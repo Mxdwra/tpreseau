@@ -7,13 +7,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* Format du fichier :
- *     NOTEPAD <rev> <prochain_id>
- *     <id> <texte>
- *     <id> <texte>
- *     ...
- * La premiere ligne garde la revision et le prochain ID, pour que les IDs
- * ne soient jamais reutilises, meme apres un redemarrage du serveur. */
 #define MARQUEUR "NOTEPAD"
 
 int doc_trouver(const Document *d, unsigned long id) {
